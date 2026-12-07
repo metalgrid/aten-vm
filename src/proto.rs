@@ -19,6 +19,11 @@ const IO_TIMEOUT: Duration = Duration::from_secs(20);
 /// a dead peer; treat it as a disconnect so the caller can reconnect or exit.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const UNMOUNT_TIMEOUT: Duration = Duration::from_secs(3);
+/// vUSB serves one CBW at a time over high-latency paths (SOCKS detours,
+/// remote BMCs, small embedded TCP windows), where a 1 MiB read can take
+/// minutes. A fixed per-command deadline would abort healthy transfers, so
+/// the SCSI deadline grows with the transfer at this floor throughput.
+const MIN_SCSI_BYTES_PER_SEC: u64 = 16 * 1024;
 const MAX_FRAME: usize = 128 * 1024;
 const BLOCK: u64 = 2048;
 const ENDPOINTS: &[u8] = &[6, 3, 1, 0x10, 2, 0x20, 3, 0x30];
@@ -152,6 +157,7 @@ pub async fn probe(host: &str, port: u16, slot: u8) -> Result<()> {
     check_slot(slot)?;
     timeout(IO_TIMEOUT, async {
         let mut stream = TcpStream::connect((host, port)).await?;
+        stream.set_nodelay(true)?;
         probe_stream(&mut stream, slot).await?;
         stream.shutdown().await?;
         Ok(())
@@ -271,6 +277,17 @@ pub async fn unmount<S: AsyncWrite + Unpin>(stream: &mut S, slot: u8) -> Result<
             "virtual-media unplug write timed out",
         )
     })?
+}
+
+/// Deadline for one SCSI command: fixed floor for control-sized exchanges,
+/// extended by the CBW's declared data length at the floor throughput.
+fn scsi_deadline(frame: &Frame) -> Duration {
+    let expected = if frame.payload.len() >= 12 && frame.payload.starts_with(b"USBC") {
+        u32::from_le_bytes(frame.payload[8..12].try_into().unwrap()) as u64
+    } else {
+        0
+    };
+    IO_TIMEOUT.max(Duration::from_secs(5 + expected / MIN_SCSI_BYTES_PER_SEC))
 }
 
 struct Disc {
@@ -553,7 +570,8 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
                     })??;
             }
             [0x11, 2, _, 0] => {
-                timeout(IO_TIMEOUT, disc.command(stream, iso, frame))
+                let deadline = scsi_deadline(&frame);
+                timeout(deadline, disc.command(stream, iso, frame))
                     .await
                     // This deadline also covers ISO access, so an elapsed
                     // deadline cannot safely be classified as a network drop.
@@ -722,6 +740,20 @@ mod tests {
         for size in [0, 1, 2049, (u64::from(u32::MAX) + 1) * BLOCK] {
             assert!(Disc::new(size).is_err());
         }
+    }
+
+    #[test]
+    fn scsi_deadline_scales_with_transfer_size() {
+        let small = cbw(&[0x28, 0, 0, 0, 0, 0, 0, 0, 1, 0], 2048);
+        assert_eq!(scsi_deadline(&small), Duration::from_secs(20));
+        // 1 MiB at the 16 KiB/s floor: 5 s margin + 64 s transfer.
+        let big = cbw(&[0x28, 0, 0, 0, 0, 0, 0, 2, 0, 0], 512 * 1024 * 1024);
+        assert_eq!(scsi_deadline(&big), Duration::from_secs(5 + 32768));
+        let junk = Frame {
+            kind: [0x11, 2, 1, 0],
+            payload: vec![0; 12],
+        };
+        assert_eq!(scsi_deadline(&junk), Duration::from_secs(20));
     }
 
     #[tokio::test]

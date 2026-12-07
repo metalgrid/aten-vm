@@ -214,7 +214,11 @@ pub fn parse_proxy(proxy: &str) -> Result<(String, u16)> {
 async fn wire(host: &str, port: u16, proxy: Option<&(String, u16)>) -> Result<Wire> {
     let target = (host, port);
     Ok(match proxy {
-        None => Wire::Plain(tokio::net::TcpStream::connect(target).await?),
+        None => {
+            let stream = tokio::net::TcpStream::connect(target).await?;
+            stream.set_nodelay(true)?;
+            Wire::Plain(stream)
+        }
         Some((proxy_host, proxy_port)) => {
             let proxy = format!("{proxy_host}:{proxy_port}");
             let stream = if proxy_host.parse::<std::net::IpAddr>().is_ok() {

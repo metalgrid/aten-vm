@@ -144,6 +144,15 @@ data transfers may span several TCP packets.
 * The mount ends with the TCP session (the WebSocket session in HTML5 mode).
   A reconnect can cause a guest-visible media detach/reattach and cannot
   guarantee uninterrupted boot.
+* Throughput is latency-bound by design: USB bulk-only transport allows one
+  CBW at a time, so per-command speed is `read size / round-trip latency`,
+  and the BMC's embedded TCP stack adds a small receive window. Early boot
+  stages that read 2 KB at a time over a high-latency path can see ~0.02
+  MiB/s; the same mount on a LAN path, or once an OS issues 128 KiB+ reads,
+  is much faster. Run aten-vm on a host with a low-latency route to the BMC;
+  the SOCKS proxy support exists for reachability, not speed. The per-command
+  deadline scales with transfer size at a 16 KiB/s floor, so slow-but-healthy
+  transfers are not aborted.
 * The HTML5 path is evidence-based from one firmware: Supermicro/Insyde
   01.73.11 (2021-03-10), verified live including mount and unmount. Other
   HTML5 firmwares share the client scripts but are unverified. The legacy

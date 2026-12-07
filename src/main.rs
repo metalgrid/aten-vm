@@ -350,7 +350,13 @@ async fn open_stream(
     proxy: Option<&(String, u16)>,
 ) -> Result<Stream> {
     match mode {
-        Mode::Legacy => Ok(Stream::Tcp(TcpStream::connect((host, port)).await?)),
+        Mode::Legacy => {
+            let stream = TcpStream::connect((host, port)).await?;
+            // One CBW is outstanding at a time; Nagle adds up to 40ms per
+            // CSW-sized exchange on this request/response protocol.
+            stream.set_nodelay(true)?;
+            Ok(Stream::Tcp(stream))
+        }
         Mode::Html5 => {
             // The firmware client runs the HTTP-port query on its own
             // WebSocket and then reopens before the plug-in packet
